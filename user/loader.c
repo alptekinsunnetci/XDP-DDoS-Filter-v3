@@ -1,4 +1,4 @@
-// user/loader.c
+// loader.c - Updated with Native Mode Support
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,9 +15,10 @@ int main(int argc, char **argv) {
     struct bpf_object *obj;
     int prog_fd, ifindex, err;
     struct bpf_program *prog;
+    __u32 xdp_flags = XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_DRV_MODE;
 
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <interface>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <interface> [native]\n", argv[0]);
         return 1;
     }
 
@@ -25,6 +26,14 @@ int main(int argc, char **argv) {
     if (!ifindex) {
         perror("if_nametoindex");
         return 1;
+    }
+
+    if (argc >= 3 && strcmp(argv[2], "native") == 0) {
+        printf("[*] Trying XDP Native Mode\n");
+        xdp_flags = XDP_FLAGS_DRV_MODE;
+    } else {
+        printf("[*] Using XDP Generic Mode\n");
+        xdp_flags = XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_SKB_MODE;
     }
 
     libbpf_set_strict_mode(LIBBPF_STRICT_ALL);
@@ -53,12 +62,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    err = bpf_set_link_xdp_fd(ifindex, prog_fd, 0);
+    err = bpf_set_link_xdp_fd(ifindex, prog_fd, xdp_flags);
     if (err < 0) {
-        fprintf(stderr, "Failed to attach XDP program to %s: %s\n", argv[1], strerror(-err));
+        fprintf(stderr, "Failed to attach XDP program: %s\n", strerror(-err));
         return 1;
     }
 
-    printf("XDP program loaded on interface %s\n", argv[1]);
+    printf("[+] XDP program loaded on %s successfully.\n", argv[1]);
     return 0;
 }
