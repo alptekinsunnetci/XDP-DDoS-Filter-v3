@@ -36,7 +36,6 @@
 #define ATTACK_SLOWLORIS 0x40
 #define ATTACK_CARPETBOMB 0x80
 
-// Kullanışlı yardımcı makrolar
 #define min(x, y) ((x) < (y) ? (x) : (y))
 
 SEC("xdp")
@@ -44,22 +43,21 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
 {
     void *data_end = (void *)(long)ctx->data_end;
     void *data = (void *)(long)ctx->data;
-    
+
     struct ethhdr *eth = data;
     if ((void *)(eth + 1) > data_end)
         return XDP_PASS;
-    
+
     if (eth->h_proto != __constant_htons(ETH_P_IP))
         return XDP_PASS;
-    
+
     struct iphdr *ip = (struct iphdr *)(eth + 1);
     if ((void *)(ip + 1) > data_end)
         return XDP_PASS;
-    
+
     __u32 src_ip = ip->saddr;
     __u32 dst_ip = ip->daddr;
 
-    // IP Header sanity check
     if (ip->ihl < 5 || ip->version != 4)
         return XDP_DROP;
     if (ip->tot_len == 0)
@@ -75,7 +73,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
     if (black)
         return XDP_DROP;
 
-    // Trafik sayaçlarını güncelle (byte ve packet)
+    // Trafik sayaçları
     struct traffic_stat *stat = bpf_map_lookup_elem(&traffic_map, &src_ip);
     struct traffic_stat zero = {0};
     if (!stat) {
@@ -87,7 +85,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         __sync_fetch_and_add(&stat->bytes, (__u64)(data_end - data));
     }
 
-    // Fragmented IP packet kontrolü
+    // IP Fragmentation kontrolü
     if (ip->frag_off & __constant_htons(0x1FFF)) {
         __u64 *frag_count = bpf_map_lookup_elem(&frag_counter_map, &src_ip);
         __u64 new_frag = 1;
@@ -106,8 +104,6 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         }
     }
 
-    // Protokol bazlı analiz devam edecek...
-
     if (ip->protocol == IPPROTO_TCP) {
         struct tcphdr *tcp = (void *)(ip + 1);
         if ((void *)(tcp + 1) > data_end)
@@ -117,18 +113,28 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
                       ((__u16)tcp->rst << 2) | ((__u16)tcp->psh << 3) |
                       ((__u16)tcp->ack << 4) | ((__u16)tcp->urg << 5);
 
-        // Null scan detection
-        if (flags == 0) {
-            __u32 attack = ATTACK_SYN_FLOOD;
-            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
-            __u32 rep = PENALTY_SYN;
-            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
-            if (rep >= REPUTATION_THRESHOLD)
-                goto blacklist;
-            return XDP_DROP;
+        // HTTP/HTTPS SYN FLOOD DETECTION (EKLENEN)
+        if (tcp->syn && !tcp->ack &&
+            (tcp->dest == __constant_htons(80) || tcp->dest == __constant_htons(443))) {
+
+            __u64 *http_syn_count = bpf_map_lookup_elem(&http_syn_counter_map, &src_ip);
+            __u64 new_http_syn = 1;
+            if (http_syn_count)
+                new_http_syn = *http_syn_count + 1;
+            bpf_map_update_elem(&http_syn_counter_map, &src_ip, &new_http_syn, BPF_ANY);
+
+            if (new_http_syn > 100) { // threshold
+                __u32 attack = ATTACK_SYN_FLOOD;
+                bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+                __u32 rep = 50;
+                bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+                if (rep >= REPUTATION_THRESHOLD)
+                    goto blacklist;
+                return XDP_DROP;
+            }
         }
 
-        // SYN Flood Detection
+        // Normal SYN Flood Detection
         if (tcp->syn && !tcp->ack) {
             __u64 *syn_count = bpf_map_lookup_elem(&syn_counter_map, &src_ip);
             __u64 new_syn = 1;
@@ -147,7 +153,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             }
         }
 
-        // ACK Flood / Fake Session Detection
+        // ACK Flood Detection
         if (tcp->ack && !tcp->syn && !tcp->fin && !tcp->rst) {
             __u64 *ack_count = bpf_map_lookup_elem(&ack_counter_map, &src_ip);
             __u64 new_ack = 1;
@@ -166,7 +172,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             }
         }
 
-        // Slowloris / Half-Open TCP connection detection
+        // Slowloris Detection
         if (tcp->syn && !tcp->ack) {
             __u64 ts = bpf_ktime_get_sec();
             bpf_map_update_elem(&flow_start_map, &src_ip, &ts, BPF_ANY);
@@ -186,6 +192,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
                 return XDP_DROP;
             }
         }
+
     } else if (ip->protocol == IPPROTO_UDP) {
         struct udphdr *udp = (void *)(ip + 1);
         if ((void *)(udp + 1) > data_end)
@@ -207,7 +214,6 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             return XDP_DROP;
         }
 
-        // UDP Amplification Detection (DNS, NTP, SNMP)
         __u16 dest_port = __builtin_bswap16(udp->dest);
         if (dest_port == 53 || dest_port == 123 || dest_port == 161) {
             __u32 attack = ATTACK_REFLECTION;
@@ -239,7 +245,6 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             return XDP_DROP;
         }
 
-        // Ping of Death (oversized ICMP)
         if (ip->tot_len > __constant_htons(1500)) {
             __u32 attack = ATTACK_ICMP_FLOOD;
             bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
