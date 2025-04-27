@@ -11,11 +11,15 @@
 #include "maps_v3.h"
 
 #define REPUTATION_THRESHOLD 1000
+#define SOFT_THROTTLE_MIN 300
+#define SOFT_THROTTLE_MAX 800
+
 #define SYN_THRESHOLD 300
 #define ACK_THRESHOLD 600
 #define UDP_THRESHOLD 1500
 #define ICMP_THRESHOLD 500
 #define FRAG_THRESHOLD 100
+#define CARPETBOMB_LIMIT 30
 
 #define PENALTY_SYN 5
 #define PENALTY_ACK 3
@@ -36,7 +40,24 @@
 #define ATTACK_SLOWLORIS 0x40
 #define ATTACK_CARPETBOMB 0x80
 
-#define CARPETBOMB_LIMIT 30 // Bir IP, kısa sürede 30 farklı hedefe packet atarsa carpetbomb alarmı
+static __always_inline int soft_throttle_decision(__u32 src_ip)
+{
+    __u32 *rep_ptr = bpf_map_lookup_elem(&reputation_map, &src_ip);
+    if (!rep_ptr)
+        return XDP_PASS;
+
+    __u32 rep = *rep_ptr;
+
+    if (rep >= SOFT_THROTTLE_MIN && rep <= SOFT_THROTTLE_MAX) {
+        // Soft Throttle: %50 geç, %50 drop (simple hash)
+        if ((src_ip ^ bpf_ktime_get_ns()) & 1)
+            return XDP_PASS;
+        else
+            return XDP_DROP;
+    }
+
+    return XDP_PASS;
+}
 
 SEC("xdp")
 int ddos_filter_prog_v3(struct xdp_md *ctx)
@@ -63,10 +84,12 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
     if (ip->tot_len == 0)
         return XDP_DROP;
 
+    // Whitelist kontrolü
     __u8 *white = bpf_map_lookup_elem(&whitelist_map, &src_ip);
     if (white)
         return XDP_PASS;
 
+    // Blacklist kontrolü
     __u8 *black = bpf_map_lookup_elem(&blacklist_map, &src_ip);
     if (black)
         return XDP_DROP;
@@ -83,7 +106,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         __sync_fetch_and_add(&stat->bytes, (__u64)(data_end - data));
     }
 
-    // Fragmentation Detection
+    // Fragmentation detection
     if (ip->frag_off & __constant_htons(0x1FFF)) {
         __u64 *frag_count = bpf_map_lookup_elem(&frag_counter_map, &src_ip);
         __u64 new_frag = 1;
@@ -98,21 +121,19 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
             if (rep >= REPUTATION_THRESHOLD)
                 goto blacklist;
-            return XDP_DROP;
+            return soft_throttle_decision(src_ip);
         }
     }
 
-    // ---- CARPET BOMBING DETECTION (yeni ekleme) ----
+    // Carpet Bombing detection
     __u64 src_dst_key = ((__u64)src_ip << 32) | (__u64)dst_ip;
     __u8 dummy = 1;
     bpf_map_update_elem(&src_dst_map, &src_dst_key, &dummy, BPF_ANY);
 
-    // Farklı hedef IP'lere gönderim sayısını sayalım
     __u32 counter = 0;
-    __u64 lookup_key;
     #pragma unroll
     for (int i = 0; i < 32; i++) {
-        lookup_key = ((__u64)src_ip << 32) | i;
+        __u64 lookup_key = ((__u64)src_ip << 32) | i;
         if (bpf_map_lookup_elem(&src_dst_map, &lookup_key))
             counter++;
     }
@@ -124,16 +145,16 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
         if (rep >= REPUTATION_THRESHOLD)
             goto blacklist;
-        return XDP_DROP;
+        return soft_throttle_decision(src_ip);
     }
-    // ---- CARPET BOMBING Detection bitiş ----
 
+    // TCP
     if (ip->protocol == IPPROTO_TCP) {
         struct tcphdr *tcp = (void *)(ip + 1);
         if ((void *)(tcp + 1) > data_end)
             return XDP_PASS;
 
-        // Layer7 HTTP/HTTPS SYN Flood Detection
+        // HTTP/HTTPS SYN flood detection
         if (tcp->syn && !tcp->ack &&
             (tcp->dest == __constant_htons(80) || tcp->dest == __constant_htons(443))) {
 
@@ -150,11 +171,11 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
                 bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
                 if (rep >= REPUTATION_THRESHOLD)
                     goto blacklist;
-                return XDP_DROP;
+                return soft_throttle_decision(src_ip);
             }
         }
 
-        // Normal SYN Flood Detection
+        // Normal SYN flood detection
         if (tcp->syn && !tcp->ack) {
             __u64 *syn_count = bpf_map_lookup_elem(&syn_counter_map, &src_ip);
             __u64 new_syn = 1;
@@ -169,11 +190,11 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
                 bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
                 if (rep >= REPUTATION_THRESHOLD)
                     goto blacklist;
-                return XDP_DROP;
+                return soft_throttle_decision(src_ip);
             }
         }
 
-        // ACK Flood Detection
+        // ACK flood detection
         if (tcp->ack && !tcp->syn && !tcp->fin && !tcp->rst) {
             __u64 *ack_count = bpf_map_lookup_elem(&ack_counter_map, &src_ip);
             __u64 new_ack = 1;
@@ -188,11 +209,11 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
                 bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
                 if (rep >= REPUTATION_THRESHOLD)
                     goto blacklist;
-                return XDP_DROP;
+                return soft_throttle_decision(src_ip);
             }
         }
 
-        // Slowloris Detection
+        // Slowloris detection
         if (tcp->syn && !tcp->ack) {
             __u64 ts = bpf_ktime_get_sec();
             bpf_map_update_elem(&flow_start_map, &src_ip, &ts, BPF_ANY);
@@ -209,7 +230,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
                 bpf_map_delete_elem(&flow_start_map, &src_ip);
                 if (rep >= REPUTATION_THRESHOLD)
                     goto blacklist;
-                return XDP_DROP;
+                return soft_throttle_decision(src_ip);
             }
         }
 
@@ -231,7 +252,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
             if (rep >= REPUTATION_THRESHOLD)
                 goto blacklist;
-            return XDP_DROP;
+            return soft_throttle_decision(src_ip);
         }
 
         __u16 dest_port = __builtin_bswap16(udp->dest);
@@ -242,7 +263,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
             if (rep >= REPUTATION_THRESHOLD)
                 goto blacklist;
-            return XDP_DROP;
+            return soft_throttle_decision(src_ip);
         }
     } else if (ip->protocol == IPPROTO_ICMP) {
         struct icmphdr *icmp = (void *)(ip + 1);
@@ -262,7 +283,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
             if (rep >= REPUTATION_THRESHOLD)
                 goto blacklist;
-            return XDP_DROP;
+            return soft_throttle_decision(src_ip);
         }
     }
 
