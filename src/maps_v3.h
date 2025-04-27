@@ -5,7 +5,7 @@
 #include <linux/bpf.h>
 #include <bpf/bpf_helpers.h>
 
-// Kara Liste
+// Kara Liste: IP -> 1
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 200000);
@@ -13,7 +13,7 @@ struct {
     __type(value, __u8);
 } blacklist_map SEC(".maps");
 
-// Beyaz Liste
+// Beyaz Liste: IP -> 1
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 50000);
@@ -21,7 +21,7 @@ struct {
     __type(value, __u8);
 } whitelist_map SEC(".maps");
 
-// Reputation Map
+// IP Reputation Skoru: IP -> score
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 200000);
@@ -29,7 +29,7 @@ struct {
     __type(value, __u32);
 } reputation_map SEC(".maps");
 
-// Timestamp Map
+// IP Kara Liste Süresi: IP -> timestamp
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 200000);
@@ -37,7 +37,7 @@ struct {
     __type(value, __u64);
 } timestamp_map SEC(".maps");
 
-// Trafik Sayacı
+// Trafik Sayaçları: IP -> packet+byte sayacı
 struct traffic_stat {
     __u64 packets;
     __u64 bytes;
@@ -105,12 +105,20 @@ struct {
     __type(value, __u64);
 } frag_counter_map SEC(".maps");
 
-// HTTP/HTTPS SYN Flood Counter  <---- EKLEDİĞİMİZ YENİ MAP
+// HTTP/HTTPS SYN Flood Counter (YENİ EKLENDİ)
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
     __uint(max_entries, 200000);
     __type(key, __u32);
     __type(value, __u64);
 } http_syn_counter_map SEC(".maps");
+
+// Source IP bazlı farklı hedef IP sayacı (CARPET BOMB Detection için YENİ EKLENDİ)
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 500000);
+    __type(key, __u64);  // src_ip | dst_ip birleşimi
+    __type(value, __u8); // sadece 1 byte'lık varlık bilgisi
+} src_dst_map SEC(".maps");
 
 #endif
