@@ -1,1 +1,263 @@
+// src/ddos_filter_v3.c
 
+#include <linux/bpf.h>
+#include <bpf/bpf_helpers.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <linux/icmp.h>
+
+#include "maps_v3.h"
+
+#define REPUTATION_THRESHOLD 1000
+#define SYN_THRESHOLD 300
+#define ACK_THRESHOLD 600
+#define UDP_THRESHOLD 1500
+#define ICMP_THRESHOLD 500
+#define FRAG_THRESHOLD 100
+
+#define PENALTY_SYN 5
+#define PENALTY_ACK 3
+#define PENALTY_UDP 4
+#define PENALTY_ICMP 2
+#define PENALTY_FRAGMENT 10
+#define PENALTY_SLOWLORIS 20
+#define PENALTY_AMPLIFICATION 30
+
+#define FLOW_TIMEOUT 60 // TCP flow timeout (saniye)
+
+#define ATTACK_SYN_FLOOD 0x01
+#define ATTACK_ACK_FLOOD 0x02
+#define ATTACK_UDP_FLOOD 0x04
+#define ATTACK_ICMP_FLOOD 0x08
+#define ATTACK_FRAGMENTATION 0x10
+#define ATTACK_REFLECTION 0x20
+#define ATTACK_SLOWLORIS 0x40
+#define ATTACK_CARPETBOMB 0x80
+
+// Kullanışlı yardımcı makrolar
+#define min(x, y) ((x) < (y) ? (x) : (y))
+
+SEC("xdp")
+int ddos_filter_prog_v3(struct xdp_md *ctx)
+{
+    void *data_end = (void *)(long)ctx->data_end;
+    void *data = (void *)(long)ctx->data;
+    
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return XDP_PASS;
+    
+    if (eth->h_proto != __constant_htons(ETH_P_IP))
+        return XDP_PASS;
+    
+    struct iphdr *ip = (struct iphdr *)(eth + 1);
+    if ((void *)(ip + 1) > data_end)
+        return XDP_PASS;
+    
+    __u32 src_ip = ip->saddr;
+    __u32 dst_ip = ip->daddr;
+
+    // IP Header sanity check
+    if (ip->ihl < 5 || ip->version != 4)
+        return XDP_DROP;
+    if (ip->tot_len == 0)
+        return XDP_DROP;
+
+    // Beyaz liste kontrolü
+    __u8 *white = bpf_map_lookup_elem(&whitelist_map, &src_ip);
+    if (white)
+        return XDP_PASS;
+
+    // Kara liste kontrolü
+    __u8 *black = bpf_map_lookup_elem(&blacklist_map, &src_ip);
+    if (black)
+        return XDP_DROP;
+
+    // Trafik sayaçlarını güncelle (byte ve packet)
+    struct traffic_stat *stat = bpf_map_lookup_elem(&traffic_map, &src_ip);
+    struct traffic_stat zero = {0};
+    if (!stat) {
+        bpf_map_update_elem(&traffic_map, &src_ip, &zero, BPF_ANY);
+        stat = bpf_map_lookup_elem(&traffic_map, &src_ip);
+    }
+    if (stat) {
+        __sync_fetch_and_add(&stat->packets, 1);
+        __sync_fetch_and_add(&stat->bytes, (__u64)(data_end - data));
+    }
+
+    // Fragmented IP packet kontrolü
+    if (ip->frag_off & __constant_htons(0x1FFF)) {
+        __u64 *frag_count = bpf_map_lookup_elem(&frag_counter_map, &src_ip);
+        __u64 new_frag = 1;
+        if (frag_count)
+            new_frag = *frag_count + 1;
+        bpf_map_update_elem(&frag_counter_map, &src_ip, &new_frag, BPF_ANY);
+
+        if (new_frag > FRAG_THRESHOLD) {
+            __u32 attack = ATTACK_FRAGMENTATION;
+            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+            __u32 rep = PENALTY_FRAGMENT;
+            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+            if (rep >= REPUTATION_THRESHOLD)
+                goto blacklist;
+            return XDP_DROP;
+        }
+    }
+
+    // Protokol bazlı analiz devam edecek...
+
+    if (ip->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcp = (void *)(ip + 1);
+        if ((void *)(tcp + 1) > data_end)
+            return XDP_PASS;
+
+        __u16 flags = ((__u16)tcp->fin << 0) | ((__u16)tcp->syn << 1) |
+                      ((__u16)tcp->rst << 2) | ((__u16)tcp->psh << 3) |
+                      ((__u16)tcp->ack << 4) | ((__u16)tcp->urg << 5);
+
+        // Null scan detection
+        if (flags == 0) {
+            __u32 attack = ATTACK_SYN_FLOOD;
+            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+            __u32 rep = PENALTY_SYN;
+            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+            if (rep >= REPUTATION_THRESHOLD)
+                goto blacklist;
+            return XDP_DROP;
+        }
+
+        // SYN Flood Detection
+        if (tcp->syn && !tcp->ack) {
+            __u64 *syn_count = bpf_map_lookup_elem(&syn_counter_map, &src_ip);
+            __u64 new_syn = 1;
+            if (syn_count)
+                new_syn = *syn_count + 1;
+            bpf_map_update_elem(&syn_counter_map, &src_ip, &new_syn, BPF_ANY);
+
+            if (new_syn > SYN_THRESHOLD) {
+                __u32 attack = ATTACK_SYN_FLOOD;
+                bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+                __u32 rep = PENALTY_SYN;
+                bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+                if (rep >= REPUTATION_THRESHOLD)
+                    goto blacklist;
+                return XDP_DROP;
+            }
+        }
+
+        // ACK Flood / Fake Session Detection
+        if (tcp->ack && !tcp->syn && !tcp->fin && !tcp->rst) {
+            __u64 *ack_count = bpf_map_lookup_elem(&ack_counter_map, &src_ip);
+            __u64 new_ack = 1;
+            if (ack_count)
+                new_ack = *ack_count + 1;
+            bpf_map_update_elem(&ack_counter_map, &src_ip, &new_ack, BPF_ANY);
+
+            if (new_ack > ACK_THRESHOLD) {
+                __u32 attack = ATTACK_ACK_FLOOD;
+                bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+                __u32 rep = PENALTY_ACK;
+                bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+                if (rep >= REPUTATION_THRESHOLD)
+                    goto blacklist;
+                return XDP_DROP;
+            }
+        }
+
+        // Slowloris / Half-Open TCP connection detection
+        if (tcp->syn && !tcp->ack) {
+            __u64 ts = bpf_ktime_get_sec();
+            bpf_map_update_elem(&flow_start_map, &src_ip, &ts, BPF_ANY);
+        }
+
+        __u64 *flow_start = bpf_map_lookup_elem(&flow_start_map, &src_ip);
+        if (flow_start) {
+            __u64 now = bpf_ktime_get_sec();
+            if ((now - *flow_start) > FLOW_TIMEOUT) {
+                __u32 attack = ATTACK_SLOWLORIS;
+                bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+                __u32 rep = PENALTY_SLOWLORIS;
+                bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+                bpf_map_delete_elem(&flow_start_map, &src_ip);
+                if (rep >= REPUTATION_THRESHOLD)
+                    goto blacklist;
+                return XDP_DROP;
+            }
+        }
+    } else if (ip->protocol == IPPROTO_UDP) {
+        struct udphdr *udp = (void *)(ip + 1);
+        if ((void *)(udp + 1) > data_end)
+            return XDP_PASS;
+
+        __u64 *udp_count = bpf_map_lookup_elem(&udp_counter_map, &src_ip);
+        __u64 new_udp = 1;
+        if (udp_count)
+            new_udp = *udp_count + 1;
+        bpf_map_update_elem(&udp_counter_map, &src_ip, &new_udp, BPF_ANY);
+
+        if (new_udp > UDP_THRESHOLD) {
+            __u32 attack = ATTACK_UDP_FLOOD;
+            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+            __u32 rep = PENALTY_UDP;
+            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+            if (rep >= REPUTATION_THRESHOLD)
+                goto blacklist;
+            return XDP_DROP;
+        }
+
+        // UDP Amplification Detection (DNS, NTP, SNMP)
+        __u16 dest_port = __builtin_bswap16(udp->dest);
+        if (dest_port == 53 || dest_port == 123 || dest_port == 161) {
+            __u32 attack = ATTACK_REFLECTION;
+            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+            __u32 rep = PENALTY_AMPLIFICATION;
+            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+            if (rep >= REPUTATION_THRESHOLD)
+                goto blacklist;
+            return XDP_DROP;
+        }
+    } else if (ip->protocol == IPPROTO_ICMP) {
+        struct icmphdr *icmp = (void *)(ip + 1);
+        if ((void *)(icmp + 1) > data_end)
+            return XDP_PASS;
+
+        __u64 *icmp_count = bpf_map_lookup_elem(&icmp_counter_map, &src_ip);
+        __u64 new_icmp = 1;
+        if (icmp_count)
+            new_icmp = *icmp_count + 1;
+        bpf_map_update_elem(&icmp_counter_map, &src_ip, &new_icmp, BPF_ANY);
+
+        if (new_icmp > ICMP_THRESHOLD) {
+            __u32 attack = ATTACK_ICMP_FLOOD;
+            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+            __u32 rep = PENALTY_ICMP;
+            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+            if (rep >= REPUTATION_THRESHOLD)
+                goto blacklist;
+            return XDP_DROP;
+        }
+
+        // Ping of Death (oversized ICMP)
+        if (ip->tot_len > __constant_htons(1500)) {
+            __u32 attack = ATTACK_ICMP_FLOOD;
+            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+            __u32 rep = PENALTY_ICMP;
+            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+            if (rep >= REPUTATION_THRESHOLD)
+                goto blacklist;
+            return XDP_DROP;
+        }
+    }
+
+    return XDP_PASS;
+
+blacklist:
+    bpf_map_update_elem(&blacklist_map, &src_ip, &(const __u8){1}, BPF_ANY);
+    __u64 now = bpf_ktime_get_sec();
+    bpf_map_update_elem(&timestamp_map, &src_ip, &now, BPF_ANY);
+    return XDP_DROP;
+}
+
+char _license[] SEC("license") = "GPL";
