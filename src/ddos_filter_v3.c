@@ -25,7 +25,7 @@
 #define PENALTY_SLOWLORIS 20
 #define PENALTY_AMPLIFICATION 30
 
-#define FLOW_TIMEOUT 60 // TCP flow timeout (saniye)
+#define FLOW_TIMEOUT 60
 
 #define ATTACK_SYN_FLOOD 0x01
 #define ATTACK_ACK_FLOOD 0x02
@@ -36,7 +36,7 @@
 #define ATTACK_SLOWLORIS 0x40
 #define ATTACK_CARPETBOMB 0x80
 
-#define min(x, y) ((x) < (y) ? (x) : (y))
+#define CARPETBOMB_LIMIT 30 // Bir IP, kısa sürede 30 farklı hedefe packet atarsa carpetbomb alarmı
 
 SEC("xdp")
 int ddos_filter_prog_v3(struct xdp_md *ctx)
@@ -63,12 +63,10 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
     if (ip->tot_len == 0)
         return XDP_DROP;
 
-    // Beyaz liste kontrolü
     __u8 *white = bpf_map_lookup_elem(&whitelist_map, &src_ip);
     if (white)
         return XDP_PASS;
 
-    // Kara liste kontrolü
     __u8 *black = bpf_map_lookup_elem(&blacklist_map, &src_ip);
     if (black)
         return XDP_DROP;
@@ -85,7 +83,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         __sync_fetch_and_add(&stat->bytes, (__u64)(data_end - data));
     }
 
-    // IP Fragmentation kontrolü
+    // Fragmentation Detection
     if (ip->frag_off & __constant_htons(0x1FFF)) {
         __u64 *frag_count = bpf_map_lookup_elem(&frag_counter_map, &src_ip);
         __u64 new_frag = 1;
@@ -104,16 +102,38 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         }
     }
 
+    // ---- CARPET BOMBING DETECTION (yeni ekleme) ----
+    __u64 src_dst_key = ((__u64)src_ip << 32) | (__u64)dst_ip;
+    __u8 dummy = 1;
+    bpf_map_update_elem(&src_dst_map, &src_dst_key, &dummy, BPF_ANY);
+
+    // Farklı hedef IP'lere gönderim sayısını sayalım
+    __u32 counter = 0;
+    __u64 lookup_key;
+    #pragma unroll
+    for (int i = 0; i < 32; i++) {
+        lookup_key = ((__u64)src_ip << 32) | i;
+        if (bpf_map_lookup_elem(&src_dst_map, &lookup_key))
+            counter++;
+    }
+
+    if (counter > CARPETBOMB_LIMIT) {
+        __u32 attack = ATTACK_CARPETBOMB;
+        bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
+        __u32 rep = 100;
+        bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
+        if (rep >= REPUTATION_THRESHOLD)
+            goto blacklist;
+        return XDP_DROP;
+    }
+    // ---- CARPET BOMBING Detection bitiş ----
+
     if (ip->protocol == IPPROTO_TCP) {
         struct tcphdr *tcp = (void *)(ip + 1);
         if ((void *)(tcp + 1) > data_end)
             return XDP_PASS;
 
-        __u16 flags = ((__u16)tcp->fin << 0) | ((__u16)tcp->syn << 1) |
-                      ((__u16)tcp->rst << 2) | ((__u16)tcp->psh << 3) |
-                      ((__u16)tcp->ack << 4) | ((__u16)tcp->urg << 5);
-
-        // HTTP/HTTPS SYN FLOOD DETECTION (EKLENEN)
+        // Layer7 HTTP/HTTPS SYN Flood Detection
         if (tcp->syn && !tcp->ack &&
             (tcp->dest == __constant_htons(80) || tcp->dest == __constant_htons(443))) {
 
@@ -123,7 +143,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
                 new_http_syn = *http_syn_count + 1;
             bpf_map_update_elem(&http_syn_counter_map, &src_ip, &new_http_syn, BPF_ANY);
 
-            if (new_http_syn > 100) { // threshold
+            if (new_http_syn > 100) {
                 __u32 attack = ATTACK_SYN_FLOOD;
                 bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
                 __u32 rep = 50;
@@ -236,16 +256,6 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         bpf_map_update_elem(&icmp_counter_map, &src_ip, &new_icmp, BPF_ANY);
 
         if (new_icmp > ICMP_THRESHOLD) {
-            __u32 attack = ATTACK_ICMP_FLOOD;
-            bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
-            __u32 rep = PENALTY_ICMP;
-            bpf_map_update_elem(&reputation_map, &src_ip, &rep, BPF_ANY);
-            if (rep >= REPUTATION_THRESHOLD)
-                goto blacklist;
-            return XDP_DROP;
-        }
-
-        if (ip->tot_len > __constant_htons(1500)) {
             __u32 attack = ATTACK_ICMP_FLOOD;
             bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
             __u32 rep = PENALTY_ICMP;
