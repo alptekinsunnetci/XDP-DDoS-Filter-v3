@@ -40,7 +40,6 @@
 #define ATTACK_SLOWLORIS 0x40
 #define ATTACK_CARPETBOMB 0x80
 
-// Soft throttle mechanism
 static __always_inline int soft_throttle_decision(__u32 src_ip)
 {
     __u32 *rep_ptr = bpf_map_lookup_elem(&reputation_map, &src_ip);
@@ -58,52 +57,41 @@ static __always_inline int soft_throttle_decision(__u32 src_ip)
     return XDP_PASS;
 }
 
-// Dynamic threshold calculations
-static __always_inline __u32 get_dynamic_syn_threshold()
+static __always_inline __u64 get_current_pps()
 {
     __u32 key = 0;
     __u64 *pps = bpf_map_lookup_elem(&global_packet_counter_map, &key);
     if (!pps)
-        return BASE_SYN_THRESHOLD;
+        return 0;
+    return *pps;
+}
 
-    if (*pps > 50000)
-        return BASE_SYN_THRESHOLD / 4;
-    else if (*pps > 10000)
-        return BASE_SYN_THRESHOLD / 2;
+static __always_inline __u32 dynamic_threshold_adjust(__u32 base)
+{
+    __u64 pps = get_current_pps();
+
+    if (pps > 50000)
+        return base / 4;
+    else if (pps > 10000)
+        return base / 2;
     else
-        return BASE_SYN_THRESHOLD;
+        return base;
+}
+
+static __always_inline __u32 get_dynamic_syn_threshold()
+{
+    return dynamic_threshold_adjust(BASE_SYN_THRESHOLD);
 }
 
 static __always_inline __u32 get_dynamic_udp_threshold()
 {
-    __u32 key = 0;
-    __u64 *pps = bpf_map_lookup_elem(&global_packet_counter_map, &key);
-    if (!pps)
-        return BASE_UDP_THRESHOLD;
-
-    if (*pps > 50000)
-        return BASE_UDP_THRESHOLD / 4;
-    else if (*pps > 10000)
-        return BASE_UDP_THRESHOLD / 2;
-    else
-        return BASE_UDP_THRESHOLD;
+    return dynamic_threshold_adjust(BASE_UDP_THRESHOLD);
 }
 
 static __always_inline __u32 get_dynamic_icmp_threshold()
 {
-    __u32 key = 0;
-    __u64 *pps = bpf_map_lookup_elem(&global_packet_counter_map, &key);
-    if (!pps)
-        return BASE_ICMP_THRESHOLD;
-
-    if (*pps > 50000)
-        return BASE_ICMP_THRESHOLD / 4;
-    else if (*pps > 10000)
-        return BASE_ICMP_THRESHOLD / 2;
-    else
-        return BASE_ICMP_THRESHOLD;
+    return dynamic_threshold_adjust(BASE_ICMP_THRESHOLD);
 }
-
 SEC("xdp")
 int ddos_filter_prog_v3(struct xdp_md *ctx)
 {
@@ -129,20 +117,17 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
     if (ip->tot_len == 0)
         return XDP_DROP;
 
-    // Paket başına global counter artışı
+    // Global PPS artışı
     __u32 gkey = 0;
     __u64 *gcount = bpf_map_lookup_elem(&global_packet_counter_map, &gkey);
     if (gcount)
         __sync_fetch_and_add(gcount, 1);
 
-    // Whitelist kontrolü
-    __u8 *white = bpf_map_lookup_elem(&whitelist_map, &src_ip);
-    if (white)
+    // Whitelist ve Blacklist kontrolleri
+    if (bpf_map_lookup_elem(&whitelist_map, &src_ip))
         return XDP_PASS;
 
-    // Blacklist kontrolü
-    __u8 *black = bpf_map_lookup_elem(&blacklist_map, &src_ip);
-    if (black)
+    if (bpf_map_lookup_elem(&blacklist_map, &src_ip))
         return XDP_DROP;
 
     // Trafik sayaçları
@@ -175,6 +160,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             return soft_throttle_decision(src_ip);
         }
     }
+
     // Carpet Bombing detection
     __u64 src_dst_key = ((__u64)src_ip << 32) | (__u64)dst_ip;
     __u8 dummy = 1;
@@ -197,7 +183,6 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             goto blacklist;
         return soft_throttle_decision(src_ip);
     }
-
     // TCP protokolü kontrolü
     if (ip->protocol == IPPROTO_TCP) {
         struct tcphdr *tcp = (void *)(ip + 1);
@@ -263,7 +248,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             }
         }
 
-        // Slowloris detection
+        // Slowloris Detection
         if (tcp->syn && !tcp->ack) {
             __u64 ts = bpf_ktime_get_sec();
             bpf_map_update_elem(&flow_start_map, &src_ip, &ts, BPF_ANY);
@@ -306,7 +291,7 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
             return soft_throttle_decision(src_ip);
         }
 
-        // UDP Payload Signature Analysis (Reflection attack detection)
+        // UDP Payload Signature Analysis (Reflection attacks)
         void *payload = (void *)(udp + 1);
         int payload_len = data_end - payload;
 
@@ -327,13 +312,13 @@ int ddos_filter_prog_v3(struct xdp_md *ctx)
         }
 
         if (payload_len >= 12) {
-            // DNS QTYPE kontrolü (QTYPE=255 => ANY query)
+            // DNS QTYPE kontrolü (QTYPE=255 -> ANY)
             __u8 *dns_ptr = payload + 12;
             if ((void *)(dns_ptr + 2) <= data_end) {
                 __u16 qtype;
                 __builtin_memcpy(&qtype, dns_ptr, 2);
                 qtype = __builtin_bswap16(qtype);
-                if (qtype == 255) { // DNS ANY
+                if (qtype == 255) { // DNS ANY query
                     __u32 attack = ATTACK_REFLECTION;
                     bpf_map_update_elem(&attack_type_map, &src_ip, &attack, BPF_ANY);
                     __u32 rep = PENALTY_AMPLIFICATION * 5;
